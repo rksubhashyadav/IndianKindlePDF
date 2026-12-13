@@ -1,5 +1,6 @@
 package com.example.indiankindlepdf
 
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -42,6 +43,7 @@ import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import com.tom_roush.pdfbox.rendering.PDFRenderer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -71,6 +73,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var topToolbar: LinearLayout
     private lateinit var bottomControls: LinearLayout
     private lateinit var tvBookTitle: TextView
+    private lateinit var btnBookmarkToggle: Button
+    private lateinit var btnContents: Button
     private lateinit var tvPageIndicator: TextView
     private lateinit var readingProgress: ProgressBar
     private lateinit var seekPage: SeekBar
@@ -86,7 +90,12 @@ class MainActivity : AppCompatActivity() {
     private var cropMargins: Boolean = false
     private var controlsVisible: Boolean = false
 
+    // Bookmarks & Table of Contents state
+    private val currentBookBookmarks = mutableSetOf<Int>()
+    private val tocEntries = mutableListOf<TocEntry>()
+
     data class RecentBook(val uri: String, val title: String, val lastPage: Int)
+    data class TocEntry(val title: String, val pageIndex: Int, val level: Int)
 
     // System file picker for PDFs
     private val openPdfLauncher = registerForActivityResult(
@@ -110,7 +119,6 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // PDFBox initialize karein
         PDFBoxResourceLoader.init(applicationContext)
 
         themeMode = prefs.getInt("theme_mode", 0)
@@ -120,7 +128,6 @@ class MainActivity : AppCompatActivity() {
         setContentView(rootContainer)
         refreshRecentBooks()
 
-        // Back button dabane par Reader se wapas Library mein aayein
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (readerLayout.visibility == View.VISIBLE) {
@@ -216,13 +223,11 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.WHITE)
         }
 
-        // Horizontal page swiper
         viewPager = ViewPager2(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            // Kindle page-turn animation
             setPageTransformer { page, position ->
                 when {
                     position < -1f -> page.alpha = 0f
@@ -245,6 +250,7 @@ class MainActivity : AppCompatActivity() {
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
                 override fun onPageSelected(position: Int) {
                     updatePageProgress(position)
+                    updateBookmarkButtonState(position)
                     if (currentUriString.isNotEmpty()) {
                         prefs.edit().putInt("last_page_$currentUriString", position).apply()
                     }
@@ -285,12 +291,12 @@ class MainActivity : AppCompatActivity() {
         footerBox.addView(readingProgress)
         readerLayout.addView(footerBox)
 
-        // Collapsible Top Toolbar
+        // Collapsible Top Toolbar (Library + Title + Contents + Bookmark)
         topToolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#EE1E1E1E"))
-            setPadding(dp(12), dp(14), dp(12), dp(12))
+            setPadding(dp(10), dp(14), dp(10), dp(12))
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -305,21 +311,51 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             setTextColor(Color.WHITE)
             background = roundedBg("#3A3A3A", 8)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             setOnClickListener { closeBookToLibrary() }
         }
         topToolbar.addView(btnBack)
 
         tvBookTitle = TextView(this).apply {
             text = "Book"
-            textSize = 15f
+            textSize = 14f
             setTextColor(Color.WHITE)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { marginStart = dp(12) }
+                .apply {
+                    marginStart = dp(8)
+                    marginEnd = dp(6)
+                }
         }
         topToolbar.addView(tvBookTitle)
+
+        // Contents & Bookmarks list button
+        btnContents = Button(this).apply {
+            text = "Contents"
+            textSize = 12f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = roundedBg("#3A3A3A", 8)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) }
+            setOnClickListener { showContentsAndBookmarksDialog() }
+        }
+        topToolbar.addView(btnContents)
+
+        // Bookmark add/remove toggle button
+        btnBookmarkToggle = Button(this).apply {
+            text = "☆"
+            textSize = 16f
+            setTextColor(Color.parseColor("#FFD54F"))
+            background = roundedBg("#3A3A3A", 8)
+            setPadding(dp(10), dp(2), dp(10), dp(2))
+            setOnClickListener { toggleCurrentPageBookmark() }
+        }
+        topToolbar.addView(btnBookmarkToggle)
         readerLayout.addView(topToolbar)
 
         // Collapsible Bottom Controls (Page slider, Themes, Brightness, Crop)
@@ -348,7 +384,6 @@ class MainActivity : AppCompatActivity() {
         }
         bottomControls.addView(seekPage)
 
-        // Theme Row: White | Sepia | Night
         val themeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -381,7 +416,6 @@ class MainActivity : AppCompatActivity() {
         themeRow.addView(makeThemeBtn("Night", "#141414", "#E0E0E0", 2))
         bottomControls.addView(themeRow)
 
-        // Brightness + Margin Crop Row
         val extraRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -448,6 +482,205 @@ class MainActivity : AppCompatActivity() {
         rootContainer.addView(readerLayout)
     }
 
+    // ================= BOOKMARKS & TABLE OF CONTENTS LOGIC =================
+
+    private fun loadBookmarksForBook(uriString: String) {
+        currentBookBookmarks.clear()
+        val raw = prefs.getString("bookmarks_$uriString", "[]") ?: "[]"
+        val arr = JSONArray(raw)
+        for (i in 0 until arr.length()) {
+            currentBookBookmarks.add(arr.getInt(i))
+        }
+    }
+
+    private fun saveBookmarksForBook() {
+        val arr = JSONArray()
+        currentBookBookmarks.sorted().forEach { arr.put(it) }
+        prefs.edit().putString("bookmarks_$currentUriString", arr.toString()).apply()
+    }
+
+    private fun updateBookmarkButtonState(pageIndex: Int) {
+        val isSaved = currentBookBookmarks.contains(pageIndex)
+        btnBookmarkToggle.text = if (isSaved) "★" else "☆"
+    }
+
+    private fun toggleCurrentPageBookmark() {
+        if (totalPages <= 0) return
+        val page = viewPager.currentItem
+        if (currentBookBookmarks.contains(page)) {
+            currentBookBookmarks.remove(page)
+            Toast.makeText(this, "Bookmark removed (Page ${page + 1})", Toast.LENGTH_SHORT).show()
+        } else {
+            currentBookBookmarks.add(page)
+            Toast.makeText(this, "Bookmarked Page ${page + 1}", Toast.LENGTH_SHORT).show()
+        }
+        saveBookmarksForBook()
+        updateBookmarkButtonState(page)
+    }
+
+    private fun extractTableOfContents(doc: PDDocument): List<TocEntry> {
+        val list = mutableListOf<TocEntry>()
+        val outline = doc.documentCatalog?.documentOutline ?: return list
+
+        fun walkOutline(item: PDOutlineItem?, level: Int) {
+            var current = item
+            while (current != null) {
+                val title = current.title?.trim()
+                if (!title.isNullOrEmpty()) {
+                    val destPage = try {
+                        current.findDestinationPage(doc)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val pageIdx = if (destPage != null) doc.pages.indexOf(destPage) else -1
+                    if (pageIdx >= 0) {
+                        list.add(TocEntry(title, pageIdx, level))
+                    }
+                }
+                if (current.hasChildren()) {
+                    walkOutline(current.firstChild, level + 1)
+                }
+                current = current.nextSibling
+            }
+        }
+
+        walkOutline(outline.firstChild, 0)
+        return list
+    }
+
+    private fun showContentsAndBookmarksDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(10))
+        }
+
+        // Top Tab Switcher: Bookmarks vs Table of Contents
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+
+        val btnTabBookmarks = Button(this).apply {
+            text = "Bookmarks (${currentBookBookmarks.size})"
+            textSize = 13f
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(6) }
+        }
+
+        val btnTabToc = Button(this).apply {
+            text = "Contents (${tocEntries.size})"
+            textSize = 13f
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+        }
+
+        tabRow.addView(btnTabBookmarks)
+        tabRow.addView(btnTabToc)
+        container.addView(tabRow)
+
+        val emptyHint = TextView(this).apply {
+            textSize = 14f
+            setTextColor(Color.parseColor("#666666"))
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(24), dp(12), dp(24))
+            visibility = View.GONE
+        }
+        container.addView(emptyHint)
+
+        val listView = ListView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(320)
+            )
+        }
+        container.addView(listView)
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(container)
+            .setNegativeButton("Close", null)
+            .create()
+
+        var showingBookmarks = true
+
+        fun renderTab() {
+            if (showingBookmarks) {
+                btnTabBookmarks.background = roundedBg("#2B2B2B", 8)
+                btnTabBookmarks.setTextColor(Color.WHITE)
+                btnTabToc.background = roundedBg("#E5E2DC", 8)
+                btnTabToc.setTextColor(Color.parseColor("#222222"))
+
+                val sortedPages = currentBookBookmarks.sorted()
+                if (sortedPages.isEmpty()) {
+                    listView.visibility = View.GONE
+                    emptyHint.visibility = View.VISIBLE
+                    emptyHint.text = "No bookmarks yet.\nTap ☆ in the top bar to bookmark a page."
+                } else {
+                    emptyHint.visibility = View.GONE
+                    listView.visibility = View.VISIBLE
+                    val labels = sortedPages.map { "★  Page ${it + 1} of $totalPages" }
+                    listView.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
+
+                    listView.setOnItemClickListener { _, _, pos, _ ->
+                        val targetPage = sortedPages[pos]
+                        viewPager.setCurrentItem(targetPage, false)
+                        dialog.dismiss()
+                    }
+                    listView.setOnItemLongClickListener { _, _, pos, _ ->
+                        val targetPage = sortedPages[pos]
+                        currentBookBookmarks.remove(targetPage)
+                        saveBookmarksForBook()
+                        updateBookmarkButtonState(viewPager.currentItem)
+                        btnTabBookmarks.text = "Bookmarks (${currentBookBookmarks.size})"
+                        Toast.makeText(this, "Deleted bookmark on Page ${targetPage + 1}", Toast.LENGTH_SHORT).show()
+                        renderTab()
+                        true
+                    }
+                }
+            } else {
+                btnTabToc.background = roundedBg("#2B2B2B", 8)
+                btnTabToc.setTextColor(Color.WHITE)
+                btnTabBookmarks.background = roundedBg("#E5E2DC", 8)
+                btnTabBookmarks.setTextColor(Color.parseColor("#222222"))
+
+                if (tocEntries.isEmpty()) {
+                    listView.visibility = View.GONE
+                    emptyHint.visibility = View.VISIBLE
+                    emptyHint.text = "This PDF does not contain a Table of Contents."
+                } else {
+                    emptyHint.visibility = View.GONE
+                    listView.visibility = View.VISIBLE
+                    val labels = tocEntries.map { entry ->
+                        val indent = "    ".repeat(entry.level.coerceAtMost(3))
+                        "$indent${entry.title}  (p. ${entry.pageIndex + 1})"
+                    }
+                    listView.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
+                    listView.setOnItemClickListener { _, _, pos, _ ->
+                        viewPager.setCurrentItem(tocEntries[pos].pageIndex, false)
+                        dialog.dismiss()
+                    }
+                    listView.setOnItemLongClickListener(null)
+                }
+            }
+        }
+
+        btnTabBookmarks.setOnClickListener {
+            showingBookmarks = true
+            renderTab()
+        }
+        btnTabToc.setOnClickListener {
+            showingBookmarks = false
+            renderTab()
+        }
+
+        renderTab()
+        dialog.show()
+    }
+
+    // ================= READER & RENDERING =================
+
     private fun setImmersiveMode(enable: Boolean) {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         if (enable) {
@@ -483,6 +716,9 @@ class MainActivity : AppCompatActivity() {
         topToolbar.visibility = View.GONE
         bottomControls.visibility = View.GONE
 
+        loadBookmarksForBook(uriString)
+        tocEntries.clear()
+
         libraryLayout.visibility = View.GONE
         readerLayout.visibility = View.VISIBLE
         loadingSpinner.visibility = View.VISIBLE
@@ -500,6 +736,9 @@ class MainActivity : AppCompatActivity() {
                 pdfRenderer = PDFRenderer(doc)
                 totalPages = doc.numberOfPages
 
+                val extractedToc = extractTableOfContents(doc)
+                tocEntries.addAll(extractedToc)
+
                 val savedPage = prefs.getInt("last_page_$uriString", 0)
                     .coerceIn(0, (totalPages - 1).coerceAtLeast(0))
 
@@ -510,6 +749,7 @@ class MainActivity : AppCompatActivity() {
                     viewPager.adapter = PdfPageAdapter()
                     viewPager.setCurrentItem(savedPage, false)
                     updatePageProgress(savedPage)
+                    updateBookmarkButtonState(savedPage)
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -533,6 +773,7 @@ class MainActivity : AppCompatActivity() {
         pdfDocument = null
         pdfRenderer = null
         viewPager.adapter = null
+        tocEntries.clear()
 
         readerLayout.visibility = View.GONE
         libraryLayout.visibility = View.VISIBLE
@@ -566,7 +807,6 @@ class MainActivity : AppCompatActivity() {
                 scaleType = ImageView.ScaleType.FIT_CENTER
             }
 
-            // Left edge = previous page, Center = toggle toolbar, Right edge = next page
             val gestureDetector = GestureDetector(
                 parent.context,
                 object : GestureDetector.SimpleOnGestureListener() {
@@ -658,7 +898,6 @@ class MainActivity : AppCompatActivity() {
         val paint = Paint()
 
         val matrix = if (themeMode == 1) {
-            // Warm Sepia paper tint
             ColorMatrix(
                 floatArrayOf(
                     0.96f, 0f, 0f, 0f, 0f,
@@ -668,7 +907,6 @@ class MainActivity : AppCompatActivity() {
                 )
             )
         } else {
-            // Soft Night Mode inversion
             ColorMatrix(
                 floatArrayOf(
                     -0.88f, 0f, 0f, 0f, 235f,
